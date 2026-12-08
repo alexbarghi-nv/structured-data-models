@@ -4,11 +4,13 @@
 from __future__ import annotations
 
 import math
+from contextlib import nullcontext
 from typing import Any, Literal, cast
 
 import torch
 import torch.distributed as dist
 from torch import Tensor
+from torch.nn.attention import SDPBackend, sdpa_kernel
 
 from sdm._memory import chunk_memory_limit
 from sdm._token_buffer import TokenBuffer
@@ -687,6 +689,19 @@ class _ContextParallelKumoTabular(torch.nn.Module):
         self, x: Tensor, y: Tensor, context_rows: int, cache: Cache
     ) -> Tensor:
         icl = self.model.icl_block
+        full_sdpa = x.dtype == torch.float32 and not torch.is_autocast_enabled(
+            x.device.type
+        )
+        fit_options = self.attention_options
+        if cache.is_recording and full_sdpa:
+            # Gather temporary global K/V and attend all local context queries
+            # in one SDPA call. Persistent K/V remains sharded. MATH scores use
+            # O(local_rows * context_rows) memory per head.
+            fit_options = fit_options.copy()
+            fit_options.update(
+                query_chunk_size=max(x.size(-2), 1),
+                key_chunk_size=max(context_rows, 1),
+            )
         if y.numel():
             if icl.y_emb is not None:
                 target = icl.y_emb(y)
@@ -700,15 +715,24 @@ class _ContextParallelKumoTabular(torch.nn.Module):
             key = f"icl_block.layer{index}"
             if cache.is_recording:
                 # The final fit layer only records context K/V.
-                x, entry = distributed_transformer_block(
-                    layer,
-                    query=x[..., :0, :] if index == len(icl.layers) - 1 else x,
-                    key_value=x,
-                    group=self.mesh.group,
-                    global_key_length=context_rows,
-                    return_key_value=True,
-                    **self.attention_options,
-                )
+                # Keep the measured MATH backend; efficient ICL is a separate
+                # arithmetic/backend experiment. Other dtypes retain tiling.
+                with (
+                    sdpa_kernel(SDPBackend.MATH)
+                    if full_sdpa
+                    else nullcontext()
+                ):
+                    x, entry = distributed_transformer_block(
+                        layer,
+                        query=x[..., :0, :]
+                        if index == len(icl.layers) - 1
+                        else x,
+                        key_value=x,
+                        group=self.mesh.group,
+                        global_key_length=context_rows,
+                        return_key_value=True,
+                        **fit_options,
+                    )
                 heads = icl.kv_heads
                 cache[key] = (
                     entry
