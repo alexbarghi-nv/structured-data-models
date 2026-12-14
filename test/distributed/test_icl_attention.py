@@ -43,7 +43,7 @@ def _check_fit_and_replay(
         with sdpa_kernel(SDPBackend.MATH):
             core.icl_block(x.clone(), y, cache=native_cache)
         # Invoke fit outside the reference's policy scope so the observation
-        # also checks that production fitting selects the measured backend.
+        # also checks that production fitting selects the MATH backend.
         with patch.object(F, "scaled_dot_product_attention", observe):
             model._icl(x[:, start:end].clone(), y[:, start:end], rows, cache)
 

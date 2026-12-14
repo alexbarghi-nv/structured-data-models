@@ -32,7 +32,8 @@ class ContextParallelKumoTabular(KumoTabular):
     and context-only columns are unsupported.
     Call ``fit`` and ``predict`` collectively, in the same order. Weights are
     replicated and frozen, while context K/V is partitioned across ranks.
-    CPU activation offload is a separate single-GPU :class:`KumoTabular` path.
+    Only ``offload=None`` is supported. CPU activation offload is a separate
+    single-GPU :class:`KumoTabular` path.
 
     Args:
         task: Tasks to initialize, as in :class:`KumoTabular`.
@@ -148,6 +149,7 @@ class ContextParallelKumoTabular(KumoTabular):
         estimator_batch_size argument does not combine them into batches.
         Custom recipes, callbacks, related tables and context-only columns
         are unsupported. All ranks must call fit and predict in the same order.
+        ``offload`` must be ``None``; other values raise before fitting starts.
         """
         self._validate_offload(offload, next(self.parameters()).device)
         if context_only_columns:

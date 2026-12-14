@@ -52,7 +52,6 @@ def _small_embedding_model() -> _KumoTabular:
 def _column_schedule(core, mesh, *, pipelined):
     model = _ContextParallelKumoTabular(core, mesh)
     model._fused_pure_row = True
-    model._fused_chunk_rows = 512
     model._fused_feature_tile = 64
     model._fused_replay_original = True
     model._fused_column_pipeline = pipelined
@@ -80,8 +79,22 @@ def _record_embedding(model, context, targets, mask, rows, cache):
                 return _original(value, *args, **kwargs)
 
             patches.enter_context(patch.object(column, "summarize", record))
+            patches.enter_context(
+                column.register_forward_pre_hook(
+                    _check_full_column_rows(context.size(-2)), with_kwargs=True
+                )
+            )
         embedding = model._embed_rows(context, targets, mask, rows, cache)
     return embedding, summaries
+
+
+def _check_full_column_rows(local_rows):
+    """Column application must see the complete local row shard."""
+
+    def check(module, args, kwargs):
+        assert kwargs["query"].size(-2) == local_rows
+
+    return check
 
 
 def _assert_recorded_caches_match(actual, expected):
@@ -150,6 +163,10 @@ def _pipeline_worker(rank, world, rendezvous, rows):
         start, end = mesh.rows(rows)
         caches = [_recording_cache(context) for _ in range(2)]
         with torch.inference_mode():
+            # The independent native implementation processes the full context.
+            native = core.row_embedding(
+                context, targets, mask, cache=_recording_cache(context)
+            )
             recordings = [
                 _record_embedding(
                     model,
@@ -163,6 +180,14 @@ def _pipeline_worker(rank, world, rendezvous, rows):
             ]
             expected, expected_reads = recordings[0]
             actual, actual_reads = recordings[1]
+            torch.testing.assert_close(
+                actual, native[..., start:end, :], atol=1e-6, rtol=1e-5
+            )
+            # Empty owners summarize a one-row neutral placeholder; other
+            # owners summarize all of their rows, including shards >512 rows.
+            assert all(
+                value.size(-2) == max(end - start, 1) for value in actual_reads
+            )
             assert len(expected_reads) == len(actual_reads)
             for before, after in zip(expected_reads, actual_reads):
                 torch.testing.assert_close(after, before, atol=1e-6, rtol=1e-5)
@@ -177,18 +202,19 @@ def _pipeline_worker(rank, world, rendezvous, rows):
 
 @pytest.mark.parametrize(
     ("world", "rows"),
-    [(1, 7), (2, 7), (4, 7), (4, 2), (1, 1250)],
+    [(1, 7), (2, 7), (4, 7), (4, 2), (1, 1250), (2, 1251)],
     ids=[
         "singleton",
         "uneven-two-rank",
         "uneven-four-rank",
         "empty-ranks",
-        "row-chunk-tail",
+        "full-local-buffer",
+        "uneven-full-local-buffers",
     ],
 )
 def test_recording_and_replay_match_sequential_schedule(world, rows):
-    """Pipelining preserves summary reads, outputs, cache layout and replay."""
-    # 1250 rows crosses 512-row chunks; 2 rows on 4 ranks creates empty owners.
+    """Full-buffer schedules match native embedding and preserve replay."""
+    # Large shards expose row splitting; 2 rows on 4 ranks leaves empty owners.
     spawn_workers(_pipeline_worker, world, rows)
 
 

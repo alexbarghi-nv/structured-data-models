@@ -42,7 +42,6 @@ class _ContextParallelKumoTabular(torch.nn.Module):
         # Experimental opt-in, off by default.
         self._fused_pure_row = False
         self._fused_replay_original = False
-        self._fused_chunk_rows: int | None = None
         self._fused_feature_tile: int | None = None
         self._fused_async = False
         self._fused_column_pipeline = False
@@ -214,7 +213,6 @@ class _ContextParallelKumoTabular(torch.nn.Module):
                 if not (
                     fused_eligible
                     and not torch.is_grad_enabled()
-                    and self._fused_chunk_rows == 512
                     and self._fused_feature_tile == 64
                     and (
                         (x.is_cuda and self._fused_async)
@@ -373,7 +371,7 @@ class _ContextParallelKumoTabular(torch.nn.Module):
         *,
         pipeline: bool,
     ) -> Tensor:
-        """Record/replay chunked rows with optional tiled column pipelining."""
+        """Process the full local buffer with optional column pipelining."""
         embedding = self.model.row_embedding
         feature_count = cast(
             int, cache.get("distributed.feature_count", x.size(-1))
@@ -391,23 +389,10 @@ class _ContextParallelKumoTabular(torch.nn.Module):
             device=x.device,
         )
         tokens = buffer.tensor.transpose(-2, -3)
+        column_cells = tokens[..., count:, :].transpose(-2, -3)
         positions = torch.arange(count + feature_count, device=x.device)
         layers = len(embedding.row_blocks)
         key_value: KVCacheEntry | None = None
-        # Explicit bounded views for the resident buffer; no new public API.
-        bytes_per_row = max(
-            1,
-            math.prod(batch)
-            * (count + feature_count)
-            * channels
-            * x.element_size(),
-        )
-        budget = (
-            chunk_memory_limit(x.device) if x.is_cuda else 16 * 1024 * 1024
-        )
-        chunk_rows = self._fused_chunk_rows or max(
-            1, budget // max(8 * bytes_per_row, 1)
-        )
         tile_size = (
             feature_count
             if self._fused_feature_tile is None
@@ -424,17 +409,15 @@ class _ContextParallelKumoTabular(torch.nn.Module):
         self._fused_async_queue = queue
         comm_stream = torch.cuda.Stream(device=x.device) if use_async else None
         for index in range(layers + 1):
-            summary = None
-            final_chunk = None
-            for start in range(0, rows, chunk_rows):
-                stop = min(start + chunk_rows, rows)
-                chunk = tokens[..., start:stop, :, :]
+            # Like native TokenBuffer.rows(offload=None), each pass sees all
+            # local rows. Individual operators retain automatic batching.
+            if rows:
                 if index == 0:
-                    chunk[..., :count, :] = embedding.readout_token.to(
-                        chunk.dtype
+                    tokens[..., :count, :] = embedding.readout_token.to(
+                        tokens.dtype
                     )
-                    chunk_cells = self._embed_cells(
-                        x[..., start:stop, :],
+                    cells = self._embed_cells(
+                        x,
                         categorical_mask,
                         0,
                         feature_count,
@@ -442,25 +425,20 @@ class _ContextParallelKumoTabular(torch.nn.Module):
                     )
                     if y.numel():
                         if embedding.y_emb is not None:
-                            target = embedding.y_emb(y[..., start:stop])
+                            target = embedding.y_emb(y)
                         else:
                             assert embedding.y_lin is not None
-                            target = embedding.y_lin(
-                                y[..., start:stop].unsqueeze(-1)
-                            )
-                        chunk_cells += target.unsqueeze(-2).to(
-                            chunk_cells.dtype
-                        )
+                            target = embedding.y_lin(y.unsqueeze(-1))
+                        cells += target.unsqueeze(-2).to(cells.dtype)
                         del target
-                    chunk[..., count:, :] = chunk_cells
-                    del chunk_cells
+                    tokens[..., count:, :] = cells
+                    del cells
                 else:
                     if not pipeline:
                         column = cast(
                             InducedTransformerBlock,
                             embedding.col_blocks[index - 1],
                         )
-                        column_cells = chunk[..., count:, :].transpose(-2, -3)
                         column(
                             query=column_cells,
                             key_value=key_value,
@@ -472,8 +450,8 @@ class _ContextParallelKumoTabular(torch.nn.Module):
                         cast(
                             TransformerBlock, embedding.row_blocks[index - 1]
                         ),
-                        query=chunk[..., :count, :] if final else chunk,
-                        key_value=chunk,
+                        query=tokens[..., :count, :] if final else tokens,
+                        key_value=tokens,
                         group=self.mesh.feature_group,
                         global_key_length=count + feature_count,
                         query_positions=positions[:count]
@@ -484,22 +462,10 @@ class _ContextParallelKumoTabular(torch.nn.Module):
                         **self.attention_options,
                     )
                     if final:
-                        chunk[..., :count, :] = result
+                        tokens[..., :count, :] = result
                     else:
-                        chunk.copy_(result)
-                if index < layers and not cache.is_replaying:
-                    if stop == rows:
-                        final_chunk = chunk[..., count:, :].transpose(-2, -3)
-                    else:
-                        summary = cast(
-                            InducedTransformerBlock,
-                            embedding.col_blocks[index],
-                        ).summarize(
-                            chunk[..., count:, :].transpose(-2, -3),
-                            key_len=context_rows,
-                            summary=summary,
-                            batch_size_limit="auto",
-                        )
+                        tokens.copy_(result)
+                    del result
             if index < layers:
                 key = f"row_embedding.col_block{index}"
                 if cache.is_replaying:
@@ -515,28 +481,16 @@ class _ContextParallelKumoTabular(torch.nn.Module):
                         feature_stop = min(
                             feature_start + tile_size, feature_count
                         )
-                        tile_summary = (
-                            None
-                            if summary is None
-                            else (
-                                summary[0][
-                                    ..., feature_start:feature_stop, :, :, :
-                                ],
-                                summary[1][
-                                    ..., feature_start:feature_stop, :, :
-                                ],
-                            )
-                        )
-                        if final_chunk is not None:
+                        if rows:
                             tile_summary = column.summarize(
-                                final_chunk[
+                                column_cells[
                                     ..., feature_start:feature_stop, :, :
                                 ],
                                 key_len=context_rows,
-                                summary=tile_summary,
                                 batch_size_limit="auto",
                             )
-                        if tile_summary is None:
+                        else:
+                            # Empty owners still join every summary merge.
                             dummy = tokens.new_zeros(
                                 (
                                     *batch,
@@ -576,7 +530,6 @@ class _ContextParallelKumoTabular(torch.nn.Module):
                                         column,
                                         tokens,
                                         count,
-                                        chunk_rows,
                                         *previous_feature,
                                         out,
                                         lse,
@@ -589,7 +542,6 @@ class _ContextParallelKumoTabular(torch.nn.Module):
                                     column,
                                     tokens,
                                     count,
-                                    chunk_rows,
                                     feature_start,
                                     feature_stop,
                                     out,
@@ -609,7 +561,6 @@ class _ContextParallelKumoTabular(torch.nn.Module):
                                     column,
                                     tokens,
                                     count,
-                                    chunk_rows,
                                     *previous_feature,
                                     out,
                                     lse,
@@ -660,20 +611,16 @@ class _ContextParallelKumoTabular(torch.nn.Module):
         column: InducedTransformerBlock,
         tokens: Tensor,
         readout_count: int,
-        chunk_rows: int,
         feature_start: int,
         feature_stop: int,
         out: Tensor,
         lse: Tensor,
     ) -> KVCacheEntry:
-        """Apply one completed column summary to resident row chunks."""
+        """Apply a completed feature tile to all resident local rows."""
         key_value = column.induced_key_value((out, lse))
-        rows = tokens.size(-3)
-        for start in range(0, rows, chunk_rows):
-            stop = min(start + chunk_rows, rows)
+        if tokens.size(-3):
             cells = tokens[
                 ...,
-                start:stop,
                 readout_count + feature_start : readout_count + feature_stop,
                 :,
             ].transpose(-2, -3)
@@ -715,8 +662,7 @@ class _ContextParallelKumoTabular(torch.nn.Module):
             key = f"icl_block.layer{index}"
             if cache.is_recording:
                 # The final fit layer only records context K/V.
-                # Keep the measured MATH backend; efficient ICL is a separate
-                # arithmetic/backend experiment. Other dtypes retain tiling.
+                # Use MATH for full-query FP32 fit; other dtypes retain tiling.
                 with (
                     sdpa_kernel(SDPBackend.MATH)
                     if full_sdpa

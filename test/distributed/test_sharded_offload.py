@@ -236,7 +236,6 @@ def model_worker(rank, world, path, rows):
         mode._fused_pure_row = True
         mode._fused_column_pipeline = True
         mode._fused_replay_original = True
-        mode._fused_chunk_rows = 512
         mode._fused_feature_tile = 64
         x = torch.randn(1, rows, 500)
         y = torch.randn(1, rows)

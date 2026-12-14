@@ -30,7 +30,6 @@ def pipeline():
     model._fused_pure_row = True
     model._fused_column_pipeline = True
     model._fused_replay_original = True
-    model._fused_chunk_rows = 512
     model._fused_feature_tile = 64
     return model
 
