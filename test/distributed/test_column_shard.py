@@ -78,20 +78,32 @@ def _ordered_columns(table: TableTensor, names: list[str]) -> TableTensor:
     )
 
 
+def _indices(width: int, rank: int) -> torch.Tensor:
+    start, end = RowPartition.bounds(width, rank % 2, 2)
+    return (
+        ((torch.arange(start, end)[:, None] + torch.tensor([0, 1, 3])) % width)
+        .flatten()
+        .unique()
+    )
+
+
 def _write_expected_members(
     directory, rank, world, contexts, queries, generator
 ):
     """Build native preprocessing references before workers start."""
-    start, end = RowPartition.bounds(61, rank, world)
+    start, end = RowPartition.bounds(61, rank // 2, world // 2)
     expected = []
     for original, test in zip(contexts, queries, strict=True):
+        indices = _indices(original.x.size(-1), rank)
         mean = original.x.numerical.nanmean(-2, keepdim=True)
         expected.append(
             {
-                "x": original.x.numerical[start:end],
+                "x": original.x.numerical[start:end].index_select(-1, indices),
                 "y": original.y.numerical[start:end],
-                "mean": mean.masked_fill(mean.isnan(), 0),
-                "query": test.x.numerical,
+                "mean": mean.masked_fill(mean.isnan(), 0).index_select(
+                    -1, indices
+                ),
+                "query": test.x.numerical.index_select(-1, indices),
             }
         )
     torch.save(
@@ -183,6 +195,7 @@ def _check_shard_model(
         size="small",
         pretrained=False,
         device=device,
+        feature_parts=2,
     )
     model.models[task].load_state_dict(weights)
     model.fit(
@@ -203,7 +216,7 @@ def _parity(rank: int, partition: RowPartition, directory: Path) -> None:
         directory / f"expected.rank{rank}.pt", weights_only=False
     )
     context, query, targets = data["context"], data["query"], data["targets"]
-    prepared = PreparedInputs(partition, torch.device("cpu"))
+    prepared = PreparedInputs(partition, torch.device("cpu"), 3)
     generator = torch.Generator().manual_seed(37)
     members = prepared.fit(context, targets, default_recipe(), 8, generator)
     if rank == 0:
@@ -326,7 +339,7 @@ def _invalid_context_shard(shard, targets, rank, partition, failure):
 def _check_query_shard_errors(rank, partition, data):
     """A fitted shard keeps the same cohort, feature owners and input form."""
     shard, targets = data["context"], data["targets"]
-    prepared = PreparedInputs(partition, torch.device("cpu"))
+    prepared = PreparedInputs(partition, torch.device("cpu"), 3)
     prepared.fit(shard, targets, default_recipe(), 1, torch.Generator())
     query = data["query"]
     if rank == partition.world_size - 1:
@@ -370,7 +383,7 @@ def _errors(rank: int, partition: RowPartition, directory: Path) -> None:
         local, y = _invalid_context_shard(
             shard, targets, rank, partition, failure
         )
-        prepared = PreparedInputs(partition, torch.device("cpu"))
+        prepared = PreparedInputs(partition, torch.device("cpu"), 3)
         with pytest.raises(RuntimeError, match=match):
             prepared.fit(local, y, default_recipe(), 1, torch.Generator())
     _check_query_shard_errors(rank, partition, data)
@@ -380,7 +393,7 @@ def _worker(rank: int, world: int, rendezvous: str, directory: str) -> None:
     with distributed_session(
         rank, world, rendezvous, backend="gloo", timeout_seconds=90
     ):
-        partition = RowPartition()
+        partition = RowPartition(feature_parts=2)
         _parity(rank, partition, Path(directory))
         _errors(rank, partition, Path(directory))
 
@@ -405,7 +418,7 @@ def _cuda_reference_inputs(
     # The reference alone loads the complete source-host table. Its local
     # raw variables are released before workers load direct shard files.
     x, query, y = _data() if rank == 0 else (None, None, None)
-    prepared = PreparedInputs(partition, device)
+    prepared = PreparedInputs(partition, device, 3)
     generator = torch.Generator(device=device).manual_seed(37)
     contexts = prepared.fit(x, y, default_recipe(), 8, generator)
     queries = prepared.transform(query)
@@ -426,6 +439,7 @@ def _cuda_reference_model(
         size="small",
         pretrained=False,
         device=device,
+        feature_parts=2,
     )
     model.models[task].load_state_dict(weights)
     model.fit(
@@ -447,7 +461,7 @@ def _cuda_worker(
         ) as device,
         tiny_model_config(),
     ):
-        partition = RowPartition()
+        partition = RowPartition(feature_parts=2)
         _, contexts, queries, state = _cuda_reference_inputs(
             rank, partition, device
         )
@@ -455,7 +469,7 @@ def _cuda_worker(
             Path(directory) / f"input.rank{rank}.pt", weights_only=False
         )
         context, query, y = data["context"], data["query"], data["targets"]
-        prepared = PreparedInputs(partition, device)
+        prepared = PreparedInputs(partition, device, 3)
         generator = torch.Generator(device=device).manual_seed(37)
         actual = prepared.fit(context, y, default_recipe(), 8, generator)
         if rank == 0:

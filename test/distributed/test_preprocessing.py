@@ -116,8 +116,15 @@ def _assert_prepared_member(
 ):
     """Check owned values, names, classes, masks and context means."""
     if max_columns == 500:
-        assert member.context.x.size(-1) == max_columns
-    selected = original.x.numerical[..., start:end, :].cpu()
+        assert member.feature_count == max_columns
+    selected = (
+        original.x.numerical[..., start:end, :]
+        .index_select(
+            -1,
+            member.feature_indices.to(device),
+        )
+        .cpu()
+    )
     torch.testing.assert_close(
         member.context.x.numerical,
         selected,
@@ -125,7 +132,11 @@ def _assert_prepared_member(
         atol=tolerance,
         rtol=tolerance,
     )
-    expected_names = tuple(original.x.columns[Stype.numerical])
+    assert member.feature_count == original.x.size(-1)
+    expected_names = tuple(
+        original.x.columns[Stype.numerical][index]
+        for index in member.feature_indices.tolist()
+    )
     assert tuple(member.context.x.columns[Stype.numerical]) == expected_names
     expected_mask = torch.tensor(
         [
@@ -141,7 +152,7 @@ def _assert_prepared_member(
     mean = mean.masked_fill(mean.isnan(), 0)
     torch.testing.assert_close(
         member.mean,
-        mean.cpu(),
+        mean.index_select(-1, member.feature_indices.to(device)).cpu(),
         atol=tolerance,
         rtol=tolerance,
     )
@@ -173,7 +184,7 @@ def _preprocessing_parity(
             generator=reference_generator,
         )
         expected_queries = reference.transform(query.to(device), None)
-        prepared = PreparedInputs(partition, device)
+        prepared = PreparedInputs(partition, device, 3)
         generator = torch.Generator(device=device).manual_seed(37)
         recipe = default_recipe()
         target_state = copy.deepcopy(recipe.target.state_dict())
@@ -198,12 +209,17 @@ def _preprocessing_parity(
             )
         for _ in range(2):
             queries = prepared.transform(query if rank == 0 else None)
-            for member, original in zip(
-                queries, expected_queries, strict=True
+            for member, original, context in zip(
+                queries,
+                expected_queries,
+                actual,
+                strict=True,
             ):
                 torch.testing.assert_close(
                     member.x.numerical,
-                    original.x.numerical.cpu(),
+                    original.x.numerical.index_select(
+                        -1, context.feature_indices.to(device)
+                    ).cpu(),
                     equal_nan=True,
                     atol=tolerance,
                     rtol=tolerance,
@@ -235,6 +251,7 @@ def _check_public_task(task, rank, device, x, query):
         size="small",
         pretrained=False,
         device=device,
+        feature_parts=2,
     )
     with pytest.raises(ValueError, match="does not support 'offload'"):
         model.fit(
@@ -327,7 +344,7 @@ def _inject_preprocessing_failure(
 def _failure_propagation(rank: int, partition: RowPartition) -> None:
     x = torch.arange(12).reshape(3, 4).float()
     y = torch.arange(3).reshape(-1, 1).float()
-    prepared = PreparedInputs(partition, torch.device("cpu"))
+    prepared = PreparedInputs(partition, torch.device("cpu"), 3)
     with pytest.raises(RuntimeError, match="default_recipe"):
         prepared.fit(
             x if rank == 0 else None,
@@ -343,7 +360,7 @@ def _failure_propagation(rank: int, partition: RowPartition) -> None:
             message = _inject_preprocessing_failure(
                 patch, partition, failure, original_route, encoder
             )
-            failing = PreparedInputs(partition, torch.device("cpu"))
+            failing = PreparedInputs(partition, torch.device("cpu"), 3)
             with pytest.raises(RuntimeError, match=message) as caught:
                 failing.fit(
                     x if rank == 0 else None,
@@ -388,7 +405,7 @@ def _subgroup_worker(rank: int, world: int, rendezvous: str) -> None:
             source = rank % 2
             x = torch.arange(24).reshape(6, 4).float().sin() + source
             y = torch.arange(6).reshape(-1, 1).float()
-            prepared = PreparedInputs(partition, torch.device("cpu"))
+            prepared = PreparedInputs(partition, torch.device("cpu"), 3)
             members = prepared.fit(
                 x if rank == source else None,
                 y if rank == source else None,
@@ -406,7 +423,9 @@ def _subgroup_worker(rank: int, world: int, rendezvous: str) -> None:
             start, end = partition.rows(len(x))
             torch.testing.assert_close(
                 members[0].context.x.numerical,
-                expected.x.numerical[start:end],
+                expected.x.numerical[start:end].index_select(
+                    -1, members[0].feature_indices
+                ),
             )
             queries = prepared.transform(x[:2] if rank == source else None)
             assert len(queries) == 1
@@ -415,14 +434,14 @@ def _subgroup_worker(rank: int, world: int, rendezvous: str) -> None:
             for _ in range(32):
                 current = RowPartition(parent)
                 value = torch.tensor([rank])
-                dist.all_reduce(value, group=current.group)
+                dist.all_reduce(value, group=current.row_group)
                 assert value.item() == (2 if source == 0 else 4)
             assert dist.get_pg_count() == groups
             dist.barrier()
 
 
 def test_preprocessing_subgroups_and_session_reuse() -> None:
-    """Subgroups stay isolated and caller-owned groups are reused."""
+    """Subgroups stay isolated and cached groups survive session changes."""
     spawn_workers(_subgroup_worker, 4)
 
 
@@ -430,7 +449,7 @@ def _worker(rank: int, world: int, rendezvous: str) -> None:
     with distributed_session(
         rank, world, rendezvous, backend="gloo", timeout_seconds=12
     ):
-        partition = RowPartition()
+        partition = RowPartition(feature_parts=2)
         _preprocessing_parity(rank, partition)
         _lifecycle(rank, world)
         _failure_propagation(rank, partition)
@@ -446,7 +465,7 @@ def _cuda_worker(rank: int, world: int, rendezvous: str) -> None:
     with distributed_session(
         rank, world, rendezvous, backend="nccl", timeout_seconds=90
     ) as device:
-        _preprocessing_parity(rank, RowPartition(), device)
+        _preprocessing_parity(rank, RowPartition(feature_parts=2), device)
         _lifecycle(rank, world, device)
         if world == 4:
             parents = [
@@ -454,7 +473,7 @@ def _cuda_worker(rank: int, world: int, rendezvous: str) -> None:
                 dist.new_group([1, 3], backend="nccl"),
             ]
             parent = cast(ProcessGroup, parents[rank % 2])
-            partition = RowPartition(parent)
+            partition = RowPartition(parent, feature_parts=2)
             _preprocessing_parity(partition.rank, partition, device)
 
 

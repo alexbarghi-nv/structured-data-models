@@ -29,6 +29,12 @@ def _worker(rank, world, rendezvous):
         initialize_parameters(native, device)
         model = ContextParallelKumoTabular(**kw)
         assert model.distributed_layout["embedding_row_parts"] == world
+        assert model.distributed_layout["embedding_feature_parts"] == 1
+        if world > 1:
+            with pytest.raises(ValueError, match="feature_parts=1"):
+                ContextParallelKumoTabular(
+                    **kw, feature_parts=2, sharded_column_offload=True
+                )
         model.load_state_dict(native.state_dict())
         x = torch.arange(17 * 5).view(17, 5).float().sin()
         y = torch.arange(17).view(-1, 1).float().cos()

@@ -25,7 +25,7 @@ from test.distributed.test_column_pipeline import _small_embedding_model
 def pipeline():
     return _ContextParallelKumoTabular(
         _small_embedding_model(),
-        cast(RowPartition, SimpleNamespace(group=None)),
+        cast(RowPartition, SimpleNamespace(group=None, feature_parts=1)),
     )
 
 
