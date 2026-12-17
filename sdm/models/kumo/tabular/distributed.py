@@ -50,16 +50,19 @@ class ContextParallelKumoTabular(KumoTabular):
         pretrained: Load the original pretrained checkpoint.
         device: Local device for this rank's model parameters.
         process_group: Caller-owned communicator. Defaults to the world group.
+        feature_parts: Number of ranks sharing each embedding row block.
+            Defaults to one, which keeps every feature local. Must divide the
+            process group size. Child groups live until session teardown.
         query_chunk_size: Queries per attention score tile.
         key_chunk_size: Keys per attention score and K/V broadcast tile.
         batch_chunk_size: Flattened batch entries per attention tile.
         projection_batch_size: Batch entries per projection/output/MLP chunk.
             ``"auto"`` uses the original block's memory budget and agrees on
             the minimum limit across the participating ranks.
-        sharded_column_offload: Experimental, default-off storage of
+        sharded_column_offload: Experimental, default-off pure-row storage of
             one column K/V shard per rank on CPU for GPU reconstruction.
             CUDA fits use pinned host memory for the local column and ICL
-            cache tensors. Caches belong to the current session.
+            cache tensors. Requires feature_parts=1 and session-local caches.
     """
 
     _supports_offload: ClassVar[bool] = False
@@ -72,13 +75,16 @@ class ContextParallelKumoTabular(KumoTabular):
         device: torch.device | str | None = None,
         *,
         process_group: ProcessGroup | None = None,
+        feature_parts: int = 1,
         query_chunk_size: int = 128,
         key_chunk_size: int = 256,
         batch_chunk_size: int = 16,
         projection_batch_size: int | Literal["auto"] = "auto",
         sharded_column_offload: bool = False,
     ) -> None:
-        partition = RowPartition(process_group)
+        if sharded_column_offload and feature_parts != 1:
+            raise ValueError("Sharded column offload requires feature_parts=1")
+        partition = RowPartition(process_group, feature_parts=feature_parts)
         super().__init__(
             task=task, size=size, pretrained=pretrained, device=device
         )
@@ -141,7 +147,8 @@ class ContextParallelKumoTabular(KumoTabular):
     def distributed_layout(self) -> dict[str, Any]:
         """Describe activation and context ownership in the parent group."""
         return {
-            "embedding_row_parts": self.partition.world_size,
+            "embedding_row_parts": self.partition.row_parts,
+            "embedding_feature_parts": self.partition.feature_parts,
             "icl_context_parts": self.partition.world_size,
             "replicated_weights": True,
             "source_input_rank": self.partition.source,
@@ -194,7 +201,12 @@ class ContextParallelKumoTabular(KumoTabular):
         generator = self._synchronize_generator(
             device if generator is None else generator.device, generator
         )
-        prepared = PreparedInputs(self.partition, device)
+        model = next(iter(self._execution.values()))
+        prepared = PreparedInputs(
+            self.partition,
+            device,
+            model.model.row_embedding.cell_embedding.group_size,
+        )
         members = prepared.fit(
             x,
             y,

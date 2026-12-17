@@ -137,7 +137,7 @@ def _check_feature_payloads(partition, device):
     """Exchange uneven features/rows and agree on global imputation means."""
     size, local = partition.world_size, partition.rank
     # Batched feature payloads, empty row destinations and NaN means.
-    prepared = PreparedInputs(partition, device)
+    prepared = PreparedInputs(partition, device, group_size=3)
     rows = max(1, size - 1)
     full = torch.arange(2 * rows * 3, device=device).view(2, rows, 3).float()
     full[..., 0] = torch.nan
@@ -152,7 +152,7 @@ def _check_feature_payloads(partition, device):
         full[..., left:right],
         owners[local],
         owners,
-        all_names,
+        [all_names],
         bounds,
     )
     a, b = bounds[local]
@@ -167,7 +167,7 @@ def _check_feature_payloads(partition, device):
             full[..., left:right],
             ("bad",) if local == size - 1 else owners[local],
             owners,
-            all_names,
+            [all_names],
             bounds,
         )
 

@@ -20,7 +20,7 @@ def exchange_member(
     table: Tensor,
     local_names: tuple[str, ...],
     owner_names: tuple[tuple[str, ...], ...],
-    selected: tuple[str, ...],
+    names_by_part: list[tuple[str, ...]],
     row_bounds: list[tuple[int, int]],
 ) -> tuple[Tensor, Tensor]:
     """Redistribute one estimator's owned features and context means."""
@@ -49,32 +49,41 @@ def exchange_member(
             not 0 <= left <= right <= rows for left, right in row_bounds
         ):
             raise ValueError("Invalid row partition")
-        # All destinations use the same fitted column order. Map each
-        # selected column to its owner once, then vary only the row slice.
+        # Each rank only needs its own receive positions and the columns
+        # it sends to each feature group. Row peers reuse the same plan.
+        feature_rank = prepared.partition.feature_rank
+        selected = names_by_part[feature_rank]
         owners = {
             name: (source, index)
             for source, names in enumerate(owner_names)
             for index, name in enumerate(names)
         }
-        if any(name not in owners for name in selected):
-            raise ValueError("Destination features not covered exactly once")
         positions: list[list[int]] = [[] for _ in owner_names]
-        local_columns = []
-        for position, name in enumerate(selected):
-            source, index = owners[name]
-            positions[source].append(position)
-            if source == rank:
-                local_columns.append(index)
+        columns_by_part: list[list[int]] = []
+        for part, names in enumerate(names_by_part):
+            columns = []
+            for position, name in enumerate(names):
+                if name not in owners:
+                    raise ValueError("Missing destination feature")
+                source, index = owners[name]
+                if part == feature_rank:
+                    positions[source].append(position)
+                if source == rank:
+                    columns.append(index)
+            columns_by_part.append(columns)
         # Preserve the original sequence of sign/cast/nanmean operations, now
         # on the processing device. CUDA rounding parity is a validation gate.
         mean = table.nanmean(dim=-2, keepdim=True)
         mean = mean.masked_fill(mean.isnan(), 0)
         sends, chunks = [], []
-        indices = torch.tensor(
-            local_columns, dtype=torch.int64, device=table.device
-        )
-        means = mean.index_select(-1, indices)
-        for left, right in row_bounds:
+        selections = []
+        for columns in columns_by_part:
+            indices = torch.tensor(
+                columns, dtype=torch.int64, device=table.device
+            )
+            selections.append((indices, mean.index_select(-1, indices)))
+        for destination, (left, right) in enumerate(row_bounds):
+            indices, means = selections[destination % len(selections)]
             values = table[..., left:right, :].index_select(-1, indices)
             chunk = torch.cat((values.reshape(-1), means.reshape(-1)))
             chunks.append(chunk)

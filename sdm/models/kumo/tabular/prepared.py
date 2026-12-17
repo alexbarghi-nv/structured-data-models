@@ -33,10 +33,11 @@ class PreparedInputs:
     """Preprocess owned columns on the model device and exchange model shards.
 
     Preprocessing runs on the model device. Typed control and tensor payloads
-    use the process group backend (NCCL on CUDA, Gloo in CPU protocol tests).
+    use the mesh backend (NCCL on CUDA, Gloo in CPU protocol tests).
     Groups belong to the distributed session and are released by the caller's
     teardown, not by clearing a fit.
-    Each rank receives all selected columns for its own context rows.
+    Model inputs contain only owned rows/features and their required halo,
+    which can span tiny feature axes.
     Source preprocessing retains complete context tables on the host.
     """
 
@@ -44,9 +45,11 @@ class PreparedInputs:
         self,
         partition: RowPartition,
         device: torch.device,
+        group_size: int,
     ) -> None:
         self.partition = partition
         self.device = device
+        self.group_size = group_size
         self.control = TensorControl(partition.group, device)
         self.group = self.control.group
         self.execution: RecipeExecution | None = None

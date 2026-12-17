@@ -24,6 +24,7 @@ from sdm.models.kumo.tabular.column_shard import split_inputs
 from sdm.models.kumo.tabular.input import ColumnShard
 from sdm.models.kumo.tabular.partition import (
     PreparedContext,
+    halo_indices,
 )
 from sdm.models.kumo.tabular.recipe import default_recipe
 from sdm.models.kumo.tabular.typed_exchange import exchange_member
@@ -238,8 +239,9 @@ def _draw_plan(
         plans.append((numeric_by_member[member], signs[member], chosen))
         target = targets[member]
         for rank in range(partition.world_size):
+            row_rank = rank // partition.feature_parts
             start, end = partition.bounds(
-                target.y.size(-2), rank, partition.world_size
+                target.y.size(-2), row_rank, partition.row_parts
             )
             target_parts[rank].append(target.y[..., start:end, :].clone())
     return plans, target_parts
@@ -394,21 +396,40 @@ def _exchange(
     partition = prepared.partition
     results = []
     for member, table in enumerate(local):
-        names = tuple(prepared.plans[member][2])
+        chosen = prepared.plans[member][2]
+        features = len(chosen)
         rows = table.size(-2)
-        # Fit shards context rows. Every rank replays the full query batch.
+        # Ranks with the same feature coordinate need the same columns.
+        if partition.feature_parts == 1:
+            indices = torch.arange(features, device="cpu")
+            names_by_part = [tuple(chosen)]
+        else:
+            halos = [
+                halo_indices(features, part, partition, prepared.group_size)
+                for part in range(partition.feature_parts)
+            ]
+            indices = halos[partition.feature_rank]
+            names_by_part = [
+                tuple(chosen[index] for index in halo.tolist())
+                for halo in halos
+            ]
+        names = names_by_part[partition.feature_rank]
         row_bounds = [
-            partition.bounds(rows, rank, partition.world_size)
+            partition.bounds(
+                rows,
+                destination // partition.feature_parts,
+                partition.row_parts,
+            )
             if fitting
             else (0, rows)
-            for rank in range(partition.world_size)
+            for destination in range(partition.world_size)
         ]
         data, mean = exchange_member(
             prepared,
             table.numerical,
             tuple(table.columns[Stype.numerical]),
             prepared.transport_owner_names[member],
-            names,
+            names_by_part,
             row_bounds,
         )
         output = TableTensor.from_tensor(data, columns=names)
@@ -428,6 +449,8 @@ def _exchange(
                     input_stypes=input_stypes,
                 ),
                 context_rows=rows,
+                feature_count=features,
+                feature_indices=indices,
                 mean=mean,
             )
         )
@@ -438,7 +461,7 @@ def transform_sharded(
     prepared: PreparedInputs,
     x: Tensor | TableTensor | ColumnShard | None,
 ) -> list[MemberQuery]:
-    """Apply fitted column transforms and assemble complete query rows."""
+    """Reuse local fitted column statistics and exchange query halos."""
     raw = split_inputs(prepared, x, prepared.num_estimators, fitting=False)
     processing_device = prepared.device
 

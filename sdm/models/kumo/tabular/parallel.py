@@ -62,6 +62,11 @@ class _ContextParallelKumoTabular(torch.nn.Module):
             if prepared is not None:
                 context_rows = prepared.context_rows
                 cache["distributed.context_rows"] = context_rows
+                if self.partition.feature_parts > 1:
+                    cache["distributed.feature_count"] = prepared.feature_count
+                    cache["distributed.feature_indices"] = (
+                        prepared.feature_indices.to(x.device)
+                    )
                 cache["cell_impute_mean"] = prepared.mean.to(x.device)
                 y_local = y
             else:
@@ -96,10 +101,18 @@ class _ContextParallelKumoTabular(torch.nn.Module):
         cache: Cache,
         *,
         out: Tensor | None = None,
+        columns: slice = slice(None),
     ) -> Tensor:
-        """Embed all selected columns for the local context rows."""
+        """Embed owned positions with the same circular groups as native."""
         cell = self.model.row_embedding.cell_embedding
-        index = cell._group_indices(x.size(-1), slice(None), None, x.device)
+        features = cast(
+            int, cache.get("distributed.feature_count", x.size(-1))
+        )
+        index = cell._group_indices(features, columns, None, x.device)
+        if "distributed.feature_indices" in cache:
+            index = torch.searchsorted(
+                cast(Tensor, cache["distributed.feature_indices"]), index
+            )
         return cell._forward_indexed(
             x=x,
             categorical_mask=categorical_mask,
@@ -124,6 +137,10 @@ class _ContextParallelKumoTabular(torch.nn.Module):
             # Any outstanding or failed queue must never be bypassed by
             # fallback.
             raise RuntimeError("Previous async summary did not close")
+        if self.partition.feature_parts > 1:
+            return self._embed_feature_shard(
+                x, y, categorical_mask, context_rows, cache
+            )
         if cache.is_replaying:
             return self.model.row_embedding(
                 x, y, categorical_mask, cache=cache
@@ -187,6 +204,135 @@ class _ContextParallelKumoTabular(torch.nn.Module):
                 readout = tokens[..., :count, :].clone()
                 cells = tokens[..., count:, :]
         return embedding.norm(tokens).flatten(-2)
+
+    def _embed_feature_shard(
+        self,
+        x: Tensor,
+        y: Tensor,
+        categorical_mask: Tensor,
+        context_rows: int,
+        cache: Cache,
+    ) -> Tensor:
+        """Compute local features and share each row's readout."""
+        embedding = self.model.row_embedding
+        feature_count = cast(
+            int, cache.get("distributed.feature_count", x.size(-1))
+        )
+        feature_start, feature_end = self.partition.features(feature_count)
+        cells = self._embed_cells(
+            x,
+            categorical_mask,
+            cache,
+            columns=slice(feature_start, feature_end),
+        )
+        target = embedding._embed_target(y)
+        if target is not None:
+            cells += target.unsqueeze(-2).to(cells.dtype)
+            del target
+        readout_count = embedding.readout_token.size(-2)
+        local_readout_count = (
+            readout_count if self.partition.feature_rank == 0 else 0
+        )
+        if self.partition.feature_rank == 0:
+            readout = (
+                embedding.readout_token.to(cells.dtype)
+                .expand(*cells.shape[:-2], readout_count, embedding.channels)
+                .clone()
+            )
+        else:
+            readout = cells[..., :0, :]
+        positions = torch.arange(
+            readout_count + feature_start,
+            readout_count + feature_end,
+            device=x.device,
+        )
+        if self.partition.feature_rank == 0:
+            positions = torch.cat(
+                [torch.arange(readout_count, device=x.device), positions]
+            )
+        for index, (column_module, row_module) in enumerate(
+            zip(embedding.col_blocks, embedding.row_blocks)
+        ):
+            column = cast(InducedTransformerBlock, column_module)
+            row = cast(TransformerBlock, row_module)
+            column_key = f"row_embedding.col_block{index}"
+            if feature_end > feature_start:
+                column_input = cells.transpose(-3, -2)
+                if cache.is_replaying:
+                    cells = column(
+                        query=column_input,
+                        key_value=cast(KVCacheEntry, cache[column_key]),
+                        batch_size_limit="auto",
+                    ).transpose(-3, -2)
+                else:
+                    if self.partition.row_parts == 1:
+                        induced = column.inducing_block(
+                            query=column.inducing_points,
+                            key_value=column_input,
+                            batch_size_limit="auto",
+                        )
+                    else:
+                        induced = distributed_transformer_block(
+                            column.inducing_block,
+                            query=column.inducing_points,
+                            key_value=column_input,
+                            group=self.partition.row_group,
+                            global_key_length=context_rows,
+                            replicated_query=True,
+                            return_key_value=False,
+                            **self.attention_options,
+                        )
+                    cells, entry = column.output_block(
+                        query=column_input,
+                        key_value=induced,
+                        return_key_value=True,
+                        batch_size_limit="auto",
+                    )
+                    # Native projections may be views into packed Q/K/V.
+                    # Cache sharding stores dense K/V without those gaps.
+                    cache[column_key] = entry._apply_tensor(
+                        lambda tensor: tensor.contiguous()
+                    )
+                    cells = cells.transpose(-3, -2)
+                del column_input
+            tokens = torch.cat([readout, cells], dim=-2)
+            # Release the previous cell allocation before projecting attention.
+            cells = tokens[..., :0, :]
+            del readout
+            final_layer = index == len(embedding.row_blocks) - 1
+            result = distributed_transformer_block(
+                row,
+                query=tokens[..., :local_readout_count, :]
+                if final_layer
+                else tokens,
+                key_value=tokens,
+                group=self.partition.feature_group,
+                global_key_length=readout_count + feature_count,
+                query_positions=positions[:local_readout_count]
+                if final_layer
+                else positions,
+                key_positions=positions,
+                return_key_value=False,
+                **self.attention_options,
+            )
+            if final_layer:
+                readout = result
+                cells = result
+            else:
+                readout = result[..., :local_readout_count, :].clone()
+                cells = result[..., local_readout_count:, :]
+            del result, tokens
+        if self.partition.feature_rank != 0:
+            readout = readout.new_empty(
+                (*x.shape[:-1], readout_count, embedding.channels)
+            )
+        readout = readout.contiguous()
+        dist.broadcast(
+            readout,
+            src=self.partition.readout_source,
+            group=self.partition.feature_group,
+        )
+        return embedding.norm(readout).flatten(-2)
 
     def _supports_column_pipeline(self, x: Tensor) -> bool:
         """Admit only native backends that support normalized summaries."""
@@ -450,6 +596,13 @@ class _ContextParallelKumoTabular(torch.nn.Module):
         context_rows: int,
         cache: Cache,
     ) -> Tensor:
+        if cache.is_recording and self.partition.feature_parts > 1:
+            # Row readouts are replicated across feature peers. Select each
+            # context row once before native ICL target encoding and caching.
+            row_start, _ = self.partition.rows(context_rows)
+            start, end = self.partition.context(context_rows)
+            x = x[..., start - row_start : end - row_start, :].contiguous()
+            y = y[..., start - row_start : end - row_start]
         icl = self.model.icl_block
         full_sdpa = x.dtype == torch.float32 and not torch.is_autocast_enabled(
             x.device.type
