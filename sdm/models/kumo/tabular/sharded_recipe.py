@@ -21,6 +21,7 @@ from sdm.models.kumo.tabular.column_metadata import (
     gather_column_metadata,
 )
 from sdm.models.kumo.tabular.column_shard import split_inputs
+from sdm.models.kumo.tabular.input import ColumnShard
 from sdm.models.kumo.tabular.partition import (
     PreparedContext,
 )
@@ -246,7 +247,7 @@ def _draw_plan(
 
 def fit_sharded(
     prepared: PreparedInputs,
-    x: Tensor | TableTensor | None,
+    x: Tensor | TableTensor | ColumnShard | None,
     y: Tensor | TableTensor | None,
     recipe: Recipe,
     num_estimators: int | None,
@@ -254,7 +255,7 @@ def fit_sharded(
 ) -> list[PreparedContext]:
     """Fit complete owned columns, then exchange final model shards."""
     prepared.local_result(lambda: _check_recipe(recipe))
-    raw = split_inputs(prepared, x, num_estimators, fitting=True)
+    raw = split_inputs(prepared, x, num_estimators, fitting=True, y=y)
 
     prepared.num_estimators = num_estimators
     prepared.local_raw_stypes = tuple(raw[i].stypes for i in range(len(raw)))
@@ -272,8 +273,9 @@ def fit_sharded(
             Recipe(target=recipe.target, output=recipe.output)
         )
         prepared.execution = RecipeExecution(target_recipe)
+        source_table = x.table if isinstance(x, ColumnShard) else x
         dummy = torch.empty(
-            (*x.shape[:-1], 0), dtype=torch.float32, device="cpu"
+            (*source_table.shape[:-1], 0), dtype=torch.float32, device="cpu"
         )
         return prepared.execution.fit_transform(
             dummy,
@@ -286,8 +288,14 @@ def fit_sharded(
     targets = prepared.source_result(fit_target)
     # Source-input mode keeps the global schema on rank0. Share the dictionary
     # once per fit; ordered per-member metadata subsequently travels as IDs.
-    names = prepared.broadcast(
-        column_dictionary(prepared.raw_columns) if prepared.is_source else None
+    names = (
+        column_dictionary(prepared.raw_columns)
+        if prepared.prepartitioned
+        else prepared.broadcast(
+            column_dictionary(prepared.raw_columns)
+            if prepared.is_source
+            else None
+        )
     )
     processing_device = prepared.device
 
@@ -428,7 +436,7 @@ def _exchange(
 
 def transform_sharded(
     prepared: PreparedInputs,
-    x: Tensor | TableTensor | None,
+    x: Tensor | TableTensor | ColumnShard | None,
 ) -> list[MemberQuery]:
     """Apply fitted column transforms and assemble complete query rows."""
     raw = split_inputs(prepared, x, prepared.num_estimators, fitting=False)
