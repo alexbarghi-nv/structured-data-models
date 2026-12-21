@@ -7,3 +7,5 @@ This folder contains runnable examples of `structured-data-models`:
 - [**`timeseries/`**](timeseries/): Time series foundation model examples
 
 See [`tabular/quickstart.py`](tabular/quickstart.py) for a minimal runnable `structured-data-models` example with `KumoTabular`.
+
+See [`tabular/context_parallel.py`](tabular/context_parallel.py) for collective context-parallel KumoTabular fit/predict with column-owned CUDA preprocessing.
