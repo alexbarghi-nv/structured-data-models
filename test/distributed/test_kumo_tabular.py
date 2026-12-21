@@ -55,7 +55,7 @@ def _assert_context_cache_shards(
     partition, cache, reference_cache, context_rows, world
 ):
     """Each context row has one ICL owner and the correct cached K/V."""
-    start, end = partition.rows(context_rows)
+    start, end = partition.context(context_rows)
     row_start, row_end = partition.rows(context_rows)
     assert row_start <= start <= end <= row_end
     if world == 8:
@@ -182,6 +182,7 @@ def _worker(
     world: int,
     rendezvous: str,
     cuda: bool,
+    feature_parts: int = 2,
 ) -> None:
     with distributed_session(
         rank,
@@ -190,25 +191,28 @@ def _worker(
         backend="nccl" if cuda else "gloo",
         timeout_seconds=90,
     ) as device:
-        partition = RowPartition()
+        with pytest.raises(ValueError, match="parent group"):
+            RowPartition(feature_parts=world + 1)
+        partition = RowPartition(feature_parts=feature_parts)
         cases = [(0, 5, 9), (3, 5, 9), (0, 1, 9)]
         if world == 8:
-            # Fewer rows than ranks gives empty embedding and KV owners.
+            # Fewer rows than mesh rows gives empty embedding and KV owners.
             cases.extend([(0, 5, 3), (3, 1, 3)])
         for classes, features, context_rows in cases:
             _check_model_cache_case(
                 device, world, partition, classes, features, context_rows
             )
-        _public_lifecycle(device, world)
+        _public_lifecycle(device, world, feature_parts)
 
 
-def _check_checkpoint_broadcast(device, world):
+def _check_checkpoint_broadcast(device, world, feature_parts):
     """Checkpoint loading broadcasts noncontiguous weights and buffers."""
     checkpoint = _CheckpointKumo(
         task="regression",
         size="small",
         pretrained=True,
         device=device,
+        feature_parts=feature_parts,
     )
     underlying = checkpoint.models["regression"]
     weight = underlying.row_embedding.cell_embedding.num_lin.weight
@@ -260,6 +264,7 @@ def _check_public_refit(reference, model, x, y, query, context_size, device):
 def _public_lifecycle(
     device: torch.device,
     world: int,
+    feature_parts: int = 2,
 ) -> None:
     with tiny_model_config():
         for task in ["regression", "classification"]:
@@ -271,8 +276,17 @@ def _public_lifecycle(
                 size="small",
                 pretrained=False,
                 device=device,
+                feature_parts=feature_parts,
             )
-            assert model.distributed_layout["embedding_row_parts"] == world
+            expected_rows = world // feature_parts
+            assert (
+                model.distributed_layout["embedding_row_parts"]
+                == expected_rows
+            )
+            assert (
+                model.distributed_layout["embedding_feature_parts"]
+                == feature_parts
+            )
             with torch.no_grad():
                 initialize_parameters(reference, device)
             model.models[task].load_state_dict(
@@ -298,13 +312,23 @@ def _public_lifecycle(
                 _check_public_refit(
                     reference, model, x, y, query, context_size, device
                 )
-        _check_checkpoint_broadcast(device, world)
+        _check_checkpoint_broadcast(device, world, feature_parts)
 
 
-@pytest.mark.parametrize("world", [2, 4, 8])
+@pytest.mark.parametrize("world", [2, 4])
 def test_distributed_kumo(world: int) -> None:
     """Distributed models match native predictions and public lifecycles."""
     spawn_workers(_worker, world, False)
+
+
+@pytest.mark.parametrize(
+    "feature_parts",
+    [2, 4, 1, 8],
+    ids=["4x2", "2x4", "8x1", "1x8"],
+)
+def test_eight_rank_partitions(feature_parts: int) -> None:
+    """Every mesh layout preserves predictions and unique cache ownership."""
+    spawn_workers(_worker, 8, False, feature_parts)
 
 
 @pytest.mark.cuda
